@@ -20,6 +20,13 @@ jobs:
         run: |
           v=$(grep -m1 '^SB_VERSION=' deploy.sh | cut -d'"' -f2)
           curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v$v/sing-box-$v-linux-amd64-musl.tar.gz | sudo tar xz -C /usr/local/bin --strip-components=1 sing-box-$v-linux-amd64-musl/sing-box
+      - name: 装校验 clash.yaml 用的 mihomo
+        run: |
+          v=v1.19.35
+          curl -fsSLo /tmp/mihomo.gz https://github.com/MetaCubeX/mihomo/releases/download/$v/mihomo-linux-amd64-compatible-$v.gz
+          echo "798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f  /tmp/mihomo.gz" | sha256sum -c -
+          gunzip -c /tmp/mihomo.gz | sudo tee /usr/local/bin/mihomo >/dev/null
+          sudo chmod +x /usr/local/bin/mihomo
       - run: tests/docker-test.sh ${{ matrix.image }}
   regressions:
     runs-on: ubuntu-24.04

@@ -1067,7 +1067,7 @@ show_info() {
     else echo "  ${B}${P_NAME[$p]}${N}  端口 $port/${net/both/tcp+udp}"; fi
   done
   if [ -z "$want" ]; then
-    if [ -t 0 ] && [ -t 1 ]; then want=$(choose_clients); else want=link; fi
+    if [ -t 0 ] && [ -t 1 ]; then want=$(choose_clients); else want="link"; fi
   fi
   for c in $want; do
     case $c in

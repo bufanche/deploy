@@ -30,3 +30,27 @@ test_all_clients() {
   done
   return $fail
 }
+
+# Clash 系配置：先用本机 mihomo 校验整份 clash.yaml，再逐个节点实际连通；$1 = clash.yaml 路径
+test_clash_one() {
+  local f=$1 name=$2 dir pid ok=1
+  dir=$(mktemp -d)
+  { echo "mixed-port: 17891"; echo "log-level: error"; echo "ipv6: false"
+    awk '/^proxies:/{on=1} /^proxy-groups:/{on=0} on' "$f" | sed 's/^    server: .*/    server: "127.0.0.1"/'
+    echo "rules:"; echo "  - MATCH,$name"; } > "$dir/config.yaml"
+  mihomo -d "$dir" -f "$dir/config.yaml" >/tmp/bfc-clash.log 2>&1 & pid=$!
+  sleep 1.5
+  curl -s --max-time 12 -x socks5h://127.0.0.1:17891 https://www.cloudflare.com/cdn-cgi/trace | grep -q '^ip=' && ok=0
+  kill $pid 2>/dev/null; wait $pid 2>/dev/null; rm -rf "$dir"
+  return $ok
+}
+test_all_clash() {
+  local f=$1 name fail=0 dir
+  dir=$(mktemp -d)
+  if ! mihomo -t -d "$dir" -f "$f" >/tmp/bfc-clash.log 2>&1; then echo "  ✗ clash.yaml 校验不过"; tail -5 /tmp/bfc-clash.log; rm -rf "$dir"; return 1; fi
+  rm -rf "$dir"; echo "  ✓ clash.yaml 校验通过"
+  while read -r name; do
+    if test_clash_one "$f" "$name"; then echo "  ✓ Clash $name"; else echo "  ✗ Clash $name"; tail -3 /tmp/bfc-clash.log; fail=1; fi
+  done < <(sed -n 's/^  - name: "\(.*\)"$/\1/p' "$f")
+  return $fail
+}

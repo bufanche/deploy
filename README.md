@@ -16,6 +16,19 @@ curl -fsSLo bfc.sh https://bufanche.com/deploy.sh && sh bfc.sh --reality --hy2
 
 **优化**：BBR + fq；按带宽和延迟计算 TCP 缓冲区；小内存机器加 swap。
 
+## 装完给什么
+
+客户端分两类，一类认链接，一类只认配置文件。装完脚本会问你用哪个，也可以在命令里加 `--client=clash` 直接指定：
+
+| 选项 | 客户端 | 给什么 |
+|---|---|---|
+| `link` 通用链接 | v2rayN、v2rayNG、小火箭 Shadowrocket、NekoBox、Hiddify、Karing | 每个协议一行 `vless://` 这类链接 |
+| `clash` Clash 系 | Clash Verge Rev、FlClash、Clash Meta for Android、Clash Mi、Clash Party、OpenClash（都是 mihomo 内核） | 完整配置 `/etc/bfc/clash.yaml`，国内直连、其他走节点 |
+| `singbox` | sing-box 官方客户端 SFA、SFI、SFM（1.12 以上） | 完整配置 `/etc/bfc/sing-box-client.json` |
+| `surge` | Surge | 装了 Snell 才有，一行 [Proxy] 配置 |
+
+Clash 系不支持 NaiveProxy 和 Snell v5，这两个不会出现在 `clash.yaml` 里。配置里的分流规则文件来自 <https://bufanche.com/tools/rules/>（镜像自 MetaCubeX/meta-rules-dat）。
+
 ## 和别的一键脚本有什么不同
 
 - **命令里看得到装了什么。** 选项全写在命令上，加 `--dry-run` 只列清单不改系统。
@@ -31,7 +44,9 @@ curl -fsSLo bfc.sh https://bufanche.com/deploy.sh && sh bfc.sh --reality --hy2
 | 命令 | 作用 |
 |---|---|
 | `bfc` | 管理菜单 |
-| `bfc info` / `bfc qr` | 节点链接 / 二维码 |
+| `bfc info` | 问你用哪个客户端，给出对应的链接或配置文件 |
+| `bfc info clash` | 直接给某一种，可选 `link`、`clash`、`singbox`、`surge`、`all` |
+| `bfc qr` | 二维码 |
 | `bfc add --tuic --anytls` | 增加协议 |
 | `bfc del tuic` | 删除协议 |
 | `bfc restart` / `bfc log` | 重启 / 日志 |
@@ -55,7 +70,7 @@ curl -fsSLo bfc.sh https://bufanche.com/deploy.sh && sh bfc.sh --reality --hy2
 
 ## 测试
 
-`tests/docker-test.sh` 在各发行版容器里安装，再用本机 sing-box 当客户端逐个协议实际连通，最后测 `bfc del`、`bfc add`、重跑和卸载。
+`tests/docker-test.sh` 在各发行版容器里安装，再用本机 sing-box 和 mihomo 当客户端逐个协议实际连通（mihomo 用的就是生成的 `clash.yaml` 里的节点），最后测 `bfc del`、`bfc add`、重跑和卸载。
 
 ```bash
 tests/docker-test.sh debian:12 ubuntu:24.04 alpine:3.22

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 在 Docker 里装一遍，再用本机 sing-box 当客户端逐个协议连通测试
 # 用法：tests/docker-test.sh debian:12 [更多镜像...]
-# 需要：docker、本机 sing-box（客户端）、jq、curl
+# 需要：docker、本机 sing-box 和 mihomo（客户端）、jq、curl
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 . tests/lib.sh
@@ -32,6 +32,13 @@ for img in "$@"; do
   echo "安装成功"
   docker exec "$name" cat /etc/bfc/client.json > "/tmp/$name.client.json"
   test_all_clients "/tmp/$name.client.json" || FAIL=1
+  docker exec "$name" cat /etc/bfc/clash.yaml > "/tmp/$name.clash.yaml"
+  test_all_clash "/tmp/$name.clash.yaml" || FAIL=1
+  docker exec "$name" cat /etc/bfc/sing-box-client.json > "/tmp/$name.sing-box-client.json"
+  sing-box check -c "/tmp/$name.sing-box-client.json" >/tmp/bfc-client.log 2>&1 && echo "  ✓ sing-box 完整配置校验通过" || { echo "  ✗ sing-box 完整配置"; tail -3 /tmp/bfc-client.log; FAIL=1; }
+  for c in link clash singbox surge all; do
+    docker exec "$name" bfc info $c >/dev/null 2>&1 || { echo "  ✗ bfc info $c"; FAIL=1; }
+  done
   # 管理命令：删一个、加回来、重跑同一条命令链接不变
   before=$(docker exec "$name" cat /etc/bfc/links.txt)
   assert_deleted "$name" socks >/dev/null 2>&1 || { echo "  ✗ bfc del"; FAIL=1; }

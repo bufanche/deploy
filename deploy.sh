@@ -25,13 +25,13 @@ fi
 set +o posix  # RHEL 8 系的 sh 是 POSIX 模式的 bash 4.4，不认 < <(...) 这类写法
 set -uo pipefail
 
-SCRIPT_VERSION="1.0.4"
-SB_VERSION="1.14.4"
+SCRIPT_VERSION="1.0.5"
+SB_VERSION="1.14.10"
 # sing-box 官方发布的 musl 静态版（所有发行版通用），sha256 由本项目下载后核对写入
 declare -A SB_SHA256=(
-  [amd64]=8f7c5f0651238850d96a0e488e5473cd77ec1a0098f63942e943f475a12057ca
-  [arm64]=b95e25f921dc5e17a4cf13327243d1177642c7e35425bf5372862c477c359f56
-  [armv7]=27c225479cd675e6d9b43e3e293c00ace72b693781c4a25b5c0de313d8c712df
+  [amd64]=24a403542634e41096e485a3ecf771a536a809450d31fe1794d41eba38ea4182
+  [arm64]=a7d6e6d3a77e572735994a3dda96a48f60b454463d2b03a6fa65bf783e3726a1
+  [armv7]=a04db1c769cb57dbde918aa4718ef251ea6bc54870f8f2bb7e8f4b467ff0f7a0
 )
 SCRIPT_URL="https://bufanche.com/deploy.sh"
 SCRIPT_URL_BACKUP="https://raw.githubusercontent.com/bufanche/deploy/main/deploy.sh"
@@ -64,6 +64,8 @@ SNI_LIST=(www.nike.com www.sony.co.jp www.honda.co.jp www.nissan.co.jp www.agoda
 
 # REALITY 目标网站：用 bufanche.com 每周扫描合格的名单随机取一个；下载不到就用上面内置的
 SNI_URL="https://bufanche.com/reality-sni.txt"
+# 客户端配置里的分流规则文件（国内域名、国内 IP），和 bufanche.com/tools/rules/ 用的是同一份
+RULES_BASE="https://bufanche.com/rules"
 pick_sni() {
   local list=() h
   while read -r h; do
@@ -126,6 +128,8 @@ usage() {
   --sni=网站         REALITY / ShadowTLS 握手网站，默认从内置名单随机选
   --hy2-obfs=类型    Hysteria2 混淆：salamander 或 gecko（gecko 需要 sing-box 1.14 以上客户端）
   --name=名字        节点名前缀，默认 bufanche
+  --client=客户端    装完直接给哪种客户端的配置，不再询问：link（通用链接）、clash、singbox、surge、all，
+                     可以写多个，例如 --client=link,clash
   --ipv6             链接里用 IPv6 地址
   --no-bbr           不开启 BBR
   --tune=带宽,延迟   按带宽（Mbps）和到国内的延迟（毫秒）调整 TCP 缓冲区，例如 --tune=1000,180
@@ -135,7 +139,9 @@ usage() {
 
 装好以后：
   bfc            打开管理菜单
-  bfc info       查看节点链接        bfc qr        显示二维码
+  bfc info       查看节点链接和各客户端配置（会问你用哪个客户端）
+  bfc info clash 直接给 Clash 系配置，同理 bfc info singbox / link / surge / all
+  bfc qr         显示二维码
   bfc add --tuic 增加协议            bfc del tuic  删除协议
   bfc restart    重启                bfc log       看日志
   bfc update     更新脚本和 sing-box bfc uninstall 卸载
@@ -279,6 +285,7 @@ parse_flags() {
       --email) [[ $v =~ ^[^@[:space:]]+@[^@[:space:]]+$ && $v != *\"* && $v != *\\* && $v != *[[:cntrl:]]* ]] || die "邮箱格式不对（不支持引号、反斜杠和控制字符）"; EMAIL=$v ;;
       --sni) valid_domain "$v" || die "SNI 格式不对：$v"; SNI=$v ;;
       --hy2-obfs) [[ $v =~ ^(salamander|gecko|none)$ ]] || die "--hy2-obfs 只能是 salamander、gecko 或 none"; HY2_OBFS=${v/none/} ;;
+      --client) CLIENT=$(normalize_clients "$v") && [ -n "$CLIENT" ] || die "--client 写 link、clash、singbox、surge 或 all，可以用逗号连着写多个，例如 --client=link,clash"; CLIENT=${CLIENT// /,} ;;
       --name) [[ $v =~ ^[A-Za-z0-9_.-]{1,24}$ ]] || die "--name 只能用英文、数字和 _.-，最长 24 个字符"; NAME=$v ;;
       --ipv6) IPV6=1 ;;
       --no-bbr) BBR=0 ;;
@@ -309,6 +316,7 @@ set_port() { printf -v "PORT_$1" '%s' "$2"; }
 enabled_protos() { local p; for p in "${PROTOS[@]}"; do [ -n "$(port_of $p)" ] && echo -n "$p "; done; }
 
 # ---------- 状态 ----------
+CLIENT=   # --client= 指定的客户端，只管这一次输出，不存进状态
 STATE_VARS=(UUID PASS SS_KEY SNELL_PSK R_PRIV R_PUB R_SID SNI CERT_SNI WS_PATH DOMAIN EMAIL HY2_OBFS HY2_OBFS_PASS
   ARGO_TOKEN ARGO_DOMAIN ARGO_PORT NAME IPV6 BBR TUNE SWAP STLS_INNER FW_RULES SWAP_MADE)
 defaults() {
@@ -820,6 +828,120 @@ client_outbound() {
   esac
 }
 
+# Clash 系客户端（mihomo 内核）的节点。一行一个键：配置要从终端里整段复制，短行不怕折行
+# mihomo 没有 NaiveProxy，Snell 只到 v3，这两个不输出
+CLASH_SKIP="naive snell"
+clash_proxy() {
+  local p=$1 port h n sni ins th
+  port=$(port_of $p); h=$(host_addr); h=${h//[\[\]]/}; n="$NAME-${P_NAME[$p]}"
+  if [ -n "$DOMAIN" ]; then sni=$DOMAIN ins=false th=$DOMAIN; else sni=$CERT_SNI ins=true th=$h; fi
+  y() { printf '    %s\n' "$@"; }
+  case " $CLASH_SKIP " in *" $p "*) return ;; esac
+  echo "  - name: \"$n\""
+  case $p in
+    reality) y "type: vless" "server: \"$h\"" "port: $port" "uuid: \"$UUID\"" "flow: xtls-rprx-vision" "udp: true" "tls: true" \
+               "servername: \"$SNI\"" "client-fingerprint: chrome" "reality-opts:" "  public-key: \"$R_PUB\"" "  short-id: \"$R_SID\"" "  support-x25519mlkem768: true" ;;
+    hy2) y "type: hysteria2" "server: \"$th\"" "port: $port" "password: \"$PASS\"" "sni: \"$sni\"" "skip-cert-verify: $ins" "alpn: [h3]"
+         [ -z "$HY2_OBFS" ] || y "obfs: $HY2_OBFS" "obfs-password: \"$HY2_OBFS_PASS\"" ;;
+    tuic) y "type: tuic" "server: \"$th\"" "port: $port" "uuid: \"$UUID\"" "password: \"$PASS\"" "congestion-controller: bbr" \
+            "udp-relay-mode: native" "sni: \"$sni\"" "skip-cert-verify: $ins" "alpn: [h3]" ;;
+    anytls) y "type: anytls" "server: \"$th\"" "port: $port" "password: \"$PASS\"" "sni: \"$sni\"" "skip-cert-verify: $ins" "client-fingerprint: chrome" "udp: true" ;;
+    ss) y "type: ss" "server: \"$h\"" "port: $port" "cipher: 2022-blake3-aes-128-gcm" "password: \"$SS_KEY\"" "udp: true" ;;
+    shadowtls) y "type: ss" "server: \"$h\"" "port: $port" "cipher: 2022-blake3-aes-128-gcm" "password: \"$SS_KEY\"" "client-fingerprint: chrome" \
+                 "plugin: shadow-tls" "plugin-opts:" "  host: \"$SNI\"" "  password: \"$PASS\"" "  version: 3" ;;
+    trojan) y "type: trojan" "server: \"$th\"" "port: $port" "password: \"$PASS\"" "sni: \"$sni\"" "skip-cert-verify: $ins" "alpn: [h2, http/1.1]" "udp: true" ;;
+    vmess) y "type: vmess" "server: \"$th\"" "port: $port" "uuid: \"$UUID\"" "alterId: 0" "cipher: auto" "udp: true" "network: ws" "ws-opts:" "  path: \"$WS_PATH\""
+           [ -z "$DOMAIN" ] || y "  headers:" "    Host: \"$DOMAIN\"" "tls: true" "servername: \"$DOMAIN\"" ;;
+    hysteria) y "type: hysteria" "server: \"$th\"" "port: $port" "auth-str: \"$PASS\"" "protocol: udp" "up: 50" "down: 200" "sni: \"$sni\"" "skip-cert-verify: $ins" "alpn: [h3]" ;;
+    socks) y "type: socks5" "server: \"$h\"" "port: $port" "username: \"$NAME\"" "password: \"$PASS\"" "udp: true" ;;
+    argo) y "type: vless" "server: \"$ARGO_DOMAIN\"" "port: 443" "uuid: \"$UUID\"" "udp: true" "tls: true" "servername: \"$ARGO_DOMAIN\"" \
+            "network: ws" "ws-opts:" "  path: \"$WS_PATH\"" "  headers:" "    Host: \"$ARGO_DOMAIN\"" ;;
+  esac
+}
+
+# 完整的 Clash 配置：国内网站直连，其他走节点。规则文件和 bufanche.com/tools/rules/ 生成的是同一份
+write_clash() {
+  local p body= one
+  for p in $(enabled_protos); do one=$(clash_proxy $p); [ -z "$one" ] || body+=$one$'\n'; done
+  if [ -z "$body" ]; then rm -f $DIR/clash.yaml; return; fi
+  cat > $DIR/clash.yaml <<EOF
+# 不翻车一键部署生成，mihomo（Clash Meta）内核的客户端通用
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+profile:
+  store-selected: true
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter: ["*.lan", "*.local", "+.msftconnecttest.com", "+.msftncsi.com", "time.*.com", "+.pool.ntp.org"]
+  respect-rules: true
+  default-nameserver: [223.5.5.5, 119.29.29.29]
+  nameserver: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+  proxy-server-nameserver: ["https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"]
+  nameserver-policy:
+    "rule-set:site-private,site-cn": ["https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"]
+proxies:
+${body%$'\n'}
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies: [自动选择, DIRECT]
+    include-all: true
+  - name: 自动选择
+    type: url-test
+    include-all: true
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+rule-providers:
+  site-private: {type: http, behavior: domain, format: mrs, url: "$RULES_BASE/mihomo/geosite/private.mrs", path: ./rules/geosite-private.mrs, interval: 86400}
+  ip-private: {type: http, behavior: ipcidr, format: mrs, url: "$RULES_BASE/mihomo/geoip/private.mrs", path: ./rules/geoip-private.mrs, interval: 86400}
+  site-cn: {type: http, behavior: domain, format: mrs, url: "$RULES_BASE/mihomo/geosite/cn.mrs", path: ./rules/geosite-cn.mrs, interval: 86400}
+  ip-cn: {type: http, behavior: ipcidr, format: mrs, url: "$RULES_BASE/mihomo/geoip/cn.mrs", path: ./rules/geoip-cn.mrs, interval: 86400}
+rules:
+  - RULE-SET,site-private,DIRECT
+  - RULE-SET,ip-private,DIRECT,no-resolve
+  - RULE-SET,site-cn,DIRECT
+  - RULE-SET,ip-cn,DIRECT
+  - MATCH,节点选择
+EOF
+}
+
+# 完整的 sing-box 客户端配置（1.12 以上）：TUN + 国内直连分流，节点取自 client.json
+write_singbox_client() {
+  local p tags= obs
+  for p in $(enabled_protos); do tags+="${tags:+,}\"$NAME-${P_NAME[$p]}\""; done
+  obs=$(sed '1d;$d' $DIR/client.json | sed '1d;$d')   # 去掉外层 {"outbounds":[ ... ]}
+  local rs='"type":"remote","format":"binary","download_detour":"直连"'
+  cat > $DIR/sing-box-client.json <<EOF
+{"log":{"level":"warn"},
+"dns":{"servers":[{"type":"https","tag":"dns-cn","server":"223.5.5.5"},{"type":"https","tag":"dns-proxy","server":"8.8.8.8","detour":"节点选择"}],
+  "rules":[{"rule_set":["site-private","site-cn"],"server":"dns-cn"}],"final":"dns-proxy","strategy":"ipv4_only"},
+"inbounds":[{"type":"tun","tag":"tun-in","address":["172.19.0.1/30"],"auto_route":true,"strict_route":true},
+  {"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":2080}],
+"outbounds":[
+$obs,
+  {"type":"selector","tag":"节点选择","outbounds":["自动选择",$tags,"直连"]},
+  {"type":"urltest","tag":"自动选择","outbounds":[$tags],"url":"https://www.gstatic.com/generate_204","interval":"5m","tolerance":50},
+  {"type":"direct","tag":"直连"}],
+"route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"直连"},
+    {"rule_set":["site-private","site-cn"],"outbound":"直连"},{"action":"resolve"},{"rule_set":["ip-cn"],"outbound":"直连"}],
+  "rule_set":[{"tag":"site-private",$rs,"url":"$RULES_BASE/sing-box/geosite/private.srs"},
+    {"tag":"site-cn",$rs,"url":"$RULES_BASE/sing-box/geosite/cn.srs"},
+    {"tag":"ip-cn",$rs,"url":"$RULES_BASE/sing-box/geoip/cn.srs"}],
+  "final":"节点选择","auto_detect_interface":true,"default_domain_resolver":"dns-cn"},
+"experimental":{"cache_file":{"enabled":true}}}
+EOF
+  $BIN format -c $DIR/sing-box-client.json -w >/dev/null 2>&1 || die "sing-box 客户端配置格式化失败"
+}
+
 write_outputs() {
   local p l first=1
   : > $DIR/links.txt
@@ -828,33 +950,141 @@ write_outputs() {
     for p in $(enabled_protos); do [ $first = 1 ] || echo ","; first=0; client_outbound $p; done
     echo ']}'; } > $DIR/client.json
   $BIN format -c $DIR/client.json -w >/dev/null 2>&1 || die "客户端配置格式化失败"
+  write_clash
+  write_singbox_client
+  host_addr > $DIR/host
   [ -n "$(port_of snell)" ] && echo "$NAME-Snell = snell, $(host_addr | tr -d '[]'), $(port_of snell), psk=$SNELL_PSK, version=5, reuse=true" > $DIR/surge.txt || rm -f $DIR/surge.txt
-  chmod 600 $DIR/links.txt $DIR/client.json
+  chmod 600 $DIR/links.txt $DIR/client.json $DIR/sing-box-client.json
+  [ ! -e $DIR/clash.yaml ] || chmod 600 $DIR/clash.yaml
 }
 
+# ---------- 按客户端给配置 ----------
+# 每种客户端要的东西不一样：有的认链接，有的只认配置文件。装完让用户选自己用的那种。
+CL_LINK="v2rayN、v2rayNG、小火箭 Shadowrocket、NekoBox、Hiddify、Karing"
+CL_CLASH="Clash Verge Rev、FlClash、Clash Meta for Android、Clash Mi、Clash Party、OpenClash"
+CL_SING="sing-box 官方客户端（安卓 SFA、iPhone 和 iPad 的 SFI、Mac 的 SFM）"
+
+# 把 --client= 或菜单里输入的内容整理成 "link clash singbox surge" 里的若干个
+normalize_clients() {
+  local x out=
+  for x in ${1//,/ }; do
+    case $x in
+      1|link|links) out+=" link" ;;
+      2|clash|mihomo) out+=" clash" ;;
+      3|singbox|sing-box) out+=" singbox" ;;
+      4|surge) out+=" surge" ;;
+      5|all) out=" link clash singbox surge" ;;
+      *) return 1 ;;
+    esac
+  done
+  echo $out
+}
+
+choose_clients() {
+  local a
+  step "你用哪个客户端？选了就给对应的东西" >&2
+  { echo "  ${B}1. 通用链接${N}   $CL_LINK"
+    echo "                复制一行链接，在客户端里选“从剪贴板导入”"
+    echo "  ${B}2. Clash 系${N}   $CL_CLASH"
+    echo "                这些不认链接，要导入一份配置文件（已经带好国内直连、国外走节点）"
+    echo "  ${B}3. sing-box${N}   $CL_SING"
+    echo "                同样要导入配置文件"
+    echo "  ${B}4. Surge${N}      只有装了 Snell 才用得上"
+    echo "  ${B}5. 全部都要${N}"
+  } >&2
+  while :; do
+    read -r -p "输入数字，可以写多个（例如 1 2），直接回车 = 1：" a || a=1
+    a=$(normalize_clients "${a:-1}") && [ -n "$a" ] && { echo "$a"; return; }
+    echo "  只能输入 1 到 5" >&2
+  done
+}
+
+# 从服务器把文件取回自己电脑的命令
+fetch_hint() { local h; h=$(cat $DIR/host 2>/dev/null); echo "scp root@${h:-服务器IP}:$1 ."; }
+dump_file() {
+  echo "${D}-------- 从下一行开始复制 --------${N}"
+  cat "$1"
+  echo "${D}-------- 复制到上一行为止 --------${N}"
+}
+
+show_links() {
+  step "通用链接（$CL_LINK）"
+  echo "  复制一整行，在客户端里选“从剪贴板导入”；手机也可以用 bfc qr 显示二维码来扫"
+  sed 's/^/  /' $DIR/links.txt
+  [ -n "$(port_of shadowtls)" ] && echo "  ${D}ShadowTLS 没有通用链接，用 Clash 系或 sing-box 的配置：bfc info clash / bfc info singbox${N}"
+  [ -z "$DOMAIN" ] && grep -qE '^(hysteria2|tuic|anytls|trojan|hysteria)://' $DIR/links.txt && \
+    echo "  ${D}Hysteria2、TUIC、AnyTLS、Trojan 用的是自签证书，链接里已经带上“跳过证书验证”${N}"
+  return 0
+}
+
+show_clash() {
+  step "Clash 系配置（$CL_CLASH）"
+  if [ ! -r $DIR/clash.yaml ]; then echo "  现在装的协议 Clash 系都不支持（NaiveProxy、Snell），换用通用链接或 sing-box"; return; fi
+  local p skipped=
+  for p in $CLASH_SKIP; do [ -z "$(port_of $p)" ] || skipped+="${skipped:+、}${P_NAME[$p]}"; done
+  echo "  老的 Clash for Windows、ClashX 用不了（内核不认 REALITY、Hysteria2），请换上面列的客户端"
+  [ -z "$skipped" ] || echo "  $skipped 不在这份配置里，Clash 系不支持"
+  echo "  配置文件在服务器上：$DIR/clash.yaml，两种拿法选一个："
+  echo "    A. 在${B}自己电脑${N}上另开一个终端窗口运行：$(fetch_hint $DIR/clash.yaml)"
+  echo "    B. 复制下面两条横线之间的全部内容，在电脑上新建一个文本文件粘贴进去，文件名存成 bufanche.yaml"
+  echo "  拿到文件以后："
+  echo "    电脑  Clash Verge Rev 打开“订阅”页，把文件拖进窗口，点一下选中它"
+  echo "    手机  把文件发到手机上，在 App 的配置页选“从文件导入”"
+  dump_file $DIR/clash.yaml
+}
+
+show_singbox() {
+  step "sing-box 配置（$CL_SING）"
+  echo "  需要 sing-box 1.12 以上。配置文件在服务器上：$DIR/sing-box-client.json，两种拿法选一个："
+  echo "    A. 在${B}自己电脑${N}上另开一个终端窗口运行：$(fetch_hint $DIR/sing-box-client.json)"
+  echo "    B. 复制下面两条横线之间的全部内容"
+  echo "  然后在 App 的 Profiles（配置）页点“新建”，类型选 Local，选“导入文件”或者把内容粘贴进去"
+  dump_file $DIR/sing-box-client.json
+}
+
+show_surge() {
+  step "Surge"
+  if [ -r $DIR/surge.txt ]; then
+    echo "  把下面这一行复制到 Surge 配置的 [Proxy] 段："
+    sed 's/^/  /' $DIR/surge.txt
+  else
+    echo "  还没装 Snell。要用 Surge 先运行：bfc add --snell"
+  fi
+}
+
+# show_info [客户端]：不写客户端时，在终端里会问；不是终端（脚本、管道）就只给通用链接
 show_info() {
   load_state
   [ -r $DIR/links.txt ] || die "还没有安装，先运行部署命令"
-  local p port net
+  local p port net want=${1:-${CLIENT:-}} c
+  if [ -n "$want" ]; then
+    want=$(normalize_clients "$want") || die "客户端写 link、clash、singbox、surge 或 all，可以用逗号连着写多个"
+  fi
   step "节点列表"
   for p in $(enabled_protos); do
     port=$(port_of $p); net=${P_NET[$p]}
     if [ "$net" = local ]; then echo "  ${B}${P_NAME[$p]}${N}  经 Cloudflare 隧道 $ARGO_DOMAIN:443（隧道公共主机名的服务地址填 http://localhost:$ARGO_PORT）"
     else echo "  ${B}${P_NAME[$p]}${N}  端口 $port/${net/both/tcp+udp}"; fi
   done
-  step "节点链接（整段复制，导入客户端）"
-  sed 's/^/  /' $DIR/links.txt
-  [ -r $DIR/surge.txt ] && { step "Snell（复制到 Surge 的 [Proxy] 段）"; sed 's/^/  /' $DIR/surge.txt; }
-  [ -n "$(port_of shadowtls)" ] && echo "  ${D}ShadowTLS 没有通用链接，sing-box 客户端配置在 $DIR/client.json${N}"
-  [ -z "$DOMAIN" ] && grep -qE '^(hysteria2|tuic|anytls|trojan|hysteria)://' $DIR/links.txt && \
-    echo "  ${D}Hysteria2、TUIC、AnyTLS、Trojan 用的是自签证书，链接里已经带上“跳过证书验证”${N}"
-  if needs_cert; then echo "  ${D}证书由 sing-box 自动申请；云安全组需持续放行 TCP 80，用于签发和续期${N}"; fi
+  if [ -z "$want" ]; then
+    if [ -t 0 ] && [ -t 1 ]; then want=$(choose_clients); else want=link; fi
+  fi
+  for c in $want; do
+    case $c in
+      link) show_links ;;
+      clash) show_clash ;;
+      singbox) show_singbox ;;
+      surge) show_surge ;;
+    esac
+  done
+  if needs_cert; then echo; echo "  ${D}证书由 sing-box 自动申请；云安全组需持续放行 TCP 80，用于签发和续期${N}"; fi
   step "下一步"
   echo "  1. 云服务商后台的安全组/防火墙放行上面的端口（甲骨文、AWS、谷歌云、阿里云、腾讯云都要手动放行）"
-  echo "  2. 客户端怎么导入：https://bufanche.com/tools/deploy/#import"
+  echo "  2. 各客户端怎么导入：https://bufanche.com/tools/deploy/#import"
   echo "  3. 连上以后测一下：IP 纯净度 https://bufanche.com/tools/ip-quality/   回程线路 https://bufanche.com/tools/route/"
-  echo "  4. 要分流配置：把链接贴进 https://bufanche.com/tools/rules/"
+  echo "  4. 想自己定分流规则：把链接贴进 https://bufanche.com/tools/rules/"
   echo
+  echo "  ${D}换一种客户端：bfc info（会再问一次），或直接 bfc info clash / singbox / link / all${N}"
   echo "  ${D}二维码：bfc qr    管理菜单：bfc    文件位置：$DIR${N}"
 }
 
@@ -1070,7 +1300,7 @@ menu() {
   echo "协议：$(for p in $(enabled_protos); do echo -n "${P_NAME[$p]} "; done)"
   cat <<EOF
 
-  1. 查看节点链接        2. 显示二维码
+  1. 节点链接和客户端配置 2. 显示二维码
   3. 增加协议            4. 删除协议
   5. 重启                6. 查看日志
   7. 更新脚本和 sing-box 8. 卸载
@@ -1092,7 +1322,8 @@ EOF
 
 dispatch() {
   case "${1:-}" in
-    info) show_info ;;
+    info) show_info "${2:-}" ;;
+    clash|singbox) show_info "$1" ;;
     qr) show_qr ;;
     add|del) do_modify "$@" ;;
     start|restart) need_root; detect_os; svc_start; info "已启动" ;;
@@ -1111,7 +1342,7 @@ dispatch() {
 main() {
   local arg
   case "${1:-}" in
-    info|qr|log|logs|version|-v|help|-h|--help|update) dispatch "$@" ;;
+    info|clash|singbox|qr|log|logs|version|-v|help|-h|--help|update) dispatch "$@" ;;
     "") if [ "$(basename "$0")" = bfc ]; then menu; else with_change_lock dispatch "$@"; fi ;;
     add|-*)
       for arg in "$@"; do
